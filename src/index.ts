@@ -11,6 +11,12 @@
  *
  * Priority: llmProxy hit > SYSTEM (env) > direct.
  *
+ * An entry may opt into hot probing (`probe: true`): a timeout/connect
+ * failure through its proxy triggers one probe through the same proxy to
+ * the provider base URL (`probeUrl`, default derived from `match`). While
+ * the probe verdict is down, that entry's traffic falls back to the system
+ * dispatcher until a recovery re-probe (`probeIntervalMs`) succeeds again.
+ *
  * apply() also registers a bundled skill (skills/dsh-llm-proxy-config/SKILL.md) that
  * carries the plugin's configuration and troubleshooting guide.
  *
@@ -51,10 +57,12 @@ import {
 import z from '@deepseek-ai/schemastery'
 import * as undici from 'undici'
 import { deepEqualJson } from './deep-equal.ts'
+import { deriveProbeUrl, probeViaProxy, redactProxyUrl, type Prober } from './probe.ts'
 import { createProxyRouterDispatcher, withUndiciErrorListener, type LlmProxyEntry } from './router.ts'
 
 export { matchOrigin } from './match.ts'
-export { createProxyRouterDispatcher, resolveRoute, type LlmProxyEntry, type RouteDecision } from './router.ts'
+export { createProxyRouterDispatcher, resolveRoute, type LlmProxyEntry, type RouteDecision, type Prober } from './router.ts'
+export { redactProxyUrl, isProbeTriggerError, deriveProbeUrl } from './probe.ts'
 
 export const name = 'dsh-llm-proxy'
 
@@ -86,7 +94,7 @@ export interface Config {
    */
   systemMode: Volatile<'env' | 'off'>
   /** Ordered LLM proxy list; the first entry whose match hits wins. */
-  llmProxy: Volatile<Array<{ match: string; proxy: string }>>
+  llmProxy: Volatile<Array<LlmProxyEntry>>
 }
 
 /** Plain (unwrapped) plugin configuration values, e.g. from an entry patch. */
@@ -100,7 +108,7 @@ export interface ConfigInput {
    */
   systemMode?: 'env' | 'off'
   /** Ordered LLM proxy list; the first entry whose match hits wins. */
-  llmProxy?: ReadonlyArray<{ match: string; proxy: string }>
+  llmProxy?: ReadonlyArray<LlmProxyEntry>
 }
 
 /**
@@ -116,42 +124,33 @@ export interface ConfigInput {
 export const Config = z.object({
   enabled: z.boolean().default(true).volatile(),
   systemMode: z.union([z.const('env'), z.const('off')]).default('env').volatile(),
+  // Note: schemastery 3.19 has no `.optional()`; object fields are
+  // inherently optional (ObjectS marks every key `?`), and resolveConfig
+  // validates the undefined branches. Declaring the base schema is enough.
   llmProxy: z.array(z.object({
     match: z.string(),
     proxy: z.string(),
+    probe: z.boolean(),
+    probeUrl: z.string(),
+    probeTimeoutMs: z.number(),
+    probeIntervalMs: z.number(),
+    probeCooldownMs: z.number(),
+    proxyCandidates: z.array(z.string()),
   })).default([]).volatile(),
 })
 
 const CONFIG_KEYS: ReadonlySet<string> = new Set(['enabled', 'systemMode', 'llmProxy'])
 
-/**
- * Mask the userinfo part of a proxy URL ("user:pass@host") so log lines and
- * error messages never carry credentials.
- */
-export function redactProxyUrl(proxyUrl: string): string {
-  let parsed: URL
-  try {
-    parsed = new URL(proxyUrl)
-  } catch {
-    // Unparsable input: best-effort masking of a credential-shaped token.
-    return proxyUrl.replace(/(^|\/\/|\s)[^\s@/]+@/, '$1***@')
-  }
-  if (!parsed.username && !parsed.password) return proxyUrl
-  const auth = parsed.password ? '***:***@' : '***@'
-  const path = parsed.pathname === '/' ? '' : parsed.pathname
-  return `${parsed.protocol}//${auth}${parsed.host}${path}${parsed.search}${parsed.hash}`
-}
-
-function validateProxyUrl(proxy: string, index: number): void {
+function validateProxyUrl(proxy: string, index: number, label = 'proxy'): void {
   let parsed: URL
   try {
     parsed = new URL(proxy)
   } catch {
-    throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].proxy is not a valid URL: "${redactProxyUrl(proxy)}"`)
+    throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].${label} is not a valid URL: "${redactProxyUrl(proxy)}"`)
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(
-      `dsh-llm-proxy: config.llmProxy[${index}].proxy must use http:// or https:// `
+      `dsh-llm-proxy: config.llmProxy[${index}].${label} must use http:// or https:// `
       + `(undici ProxyAgent does not support ${parsed.protocol}//; SOCKS is not supported)`,
     )
   }
@@ -187,7 +186,96 @@ export function resolveConfig(config: ConfigInput | undefined): ResolvedConfig {
       throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].proxy must be a non-empty string`)
     }
     validateProxyUrl(entry.proxy, index)
-    return { match: entry.match.trim(), proxy: entry.proxy.trim() }
+    const built: { -readonly [K in keyof LlmProxyEntry]: LlmProxyEntry[K] } = {
+      match: entry.match.trim(),
+      proxy: entry.proxy.trim(),
+    }
+    if (entry.probe !== undefined) {
+      if (typeof entry.probe !== 'boolean') {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probe must be a boolean`)
+      }
+      built.probe = entry.probe
+    }
+    if (entry.probeUrl !== undefined) {
+      if (typeof entry.probeUrl !== 'string' || !entry.probeUrl.trim()) {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probeUrl must be a non-empty string`)
+      }
+      const probeUrl = entry.probeUrl.trim()
+      let parsed: URL
+      try {
+        parsed = new URL(probeUrl)
+      } catch {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probeUrl is not a valid URL: "${redactProxyUrl(probeUrl)}"`)
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probeUrl must use http:// or https://`)
+      }
+      if (parsed.username || parsed.password) {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probeUrl must not contain credentials`)
+      }
+      built.probeUrl = probeUrl
+    }
+    if (entry.probeTimeoutMs !== undefined) {
+      if (
+        typeof entry.probeTimeoutMs !== 'number'
+        || !Number.isFinite(entry.probeTimeoutMs)
+        || entry.probeTimeoutMs < 100
+        || entry.probeTimeoutMs > 60_000
+      ) {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probeTimeoutMs must be a number between 100 and 60000`)
+      }
+      built.probeTimeoutMs = entry.probeTimeoutMs
+    }
+    if (entry.probeIntervalMs !== undefined) {
+      if (
+        typeof entry.probeIntervalMs !== 'number'
+        || !Number.isFinite(entry.probeIntervalMs)
+        || entry.probeIntervalMs < 1_000
+        || entry.probeIntervalMs > 300_000
+      ) {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probeIntervalMs must be a number between 1000 and 300000`)
+      }
+      built.probeIntervalMs = entry.probeIntervalMs
+    }
+    if (entry.probeCooldownMs !== undefined) {
+      if (
+        typeof entry.probeCooldownMs !== 'number'
+        || !Number.isFinite(entry.probeCooldownMs)
+        || entry.probeCooldownMs < 1_000
+        || entry.probeCooldownMs > 300_000
+      ) {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].probeCooldownMs must be a number between 1000 and 300000`)
+      }
+      built.probeCooldownMs = entry.probeCooldownMs
+    }
+    if (entry.proxyCandidates !== undefined) {
+      if (!Array.isArray(entry.proxyCandidates)) {
+        throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].proxyCandidates must be an array of proxy URLs`)
+      }
+      const candidates: string[] = []
+      for (let c = 0; c < entry.proxyCandidates.length; c += 1) {
+        const raw = entry.proxyCandidates[c]
+        if (typeof raw !== 'string' || !raw.trim()) {
+          throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].proxyCandidates[${c}] must be a non-empty string`)
+        }
+        // Same http(s)-only rule as `proxy` (validated against the trimmed
+        // URL so whitespace-padded candidates fail exactly like `proxy`),
+        // but errors must point at the offending candidate, not `.proxy`.
+        validateProxyUrl(raw.trim(), index, `proxyCandidates[${c}]`)
+        candidates.push(raw.trim())
+      }
+      // An empty chain is semantically identical to no chain; normalize it
+      // away so resolved entries keep their pre-candidates shape (the
+      // settings schema materializes absent arrays as []).
+      if (candidates.length > 0) built.proxyCandidates = candidates
+    }
+    if (built.probe === true && built.probeUrl === undefined && deriveProbeUrl(built.match) === undefined) {
+      throw new Error(
+        `dsh-llm-proxy: config.llmProxy[${index}] enables probe but no probe URL can be `
+        + `derived from match "${built.match}"; set probeUrl explicitly`,
+      )
+    }
+    return built
   })
   return Object.freeze({ enabled, systemMode, llmProxy: Object.freeze(entries) })
 }
@@ -280,6 +368,8 @@ export interface ApplyInternals {
   createSystemDispatcher?: (systemMode: 'env' | 'off') => undici.Dispatcher
   /** Creates the per-proxy dispatcher; defaults to ProxyAgent. Overridable in tests. */
   createProxyDispatcher?: (proxyUrl: string) => undici.Dispatcher
+  /** Hot-probe implementation; defaults to a HEAD through the entry proxy. */
+  prober?: Prober
 }
 
 /** One live router installation owned by the plugin context. */
@@ -393,6 +483,15 @@ export const apply = Object.assign(
       systemDispatcher,
       proxyFactory: internals.createProxyDispatcher
         ?? ((proxyUrl) => withUndiciErrorListener(new undici.ProxyAgent(proxyUrl))),
+      prober: internals.prober ?? probeViaProxy,
+      logger: (level, message) => {
+        const logger = ctx.logger as unknown as
+          | { info?: (text: string) => void; warn?: (text: string) => void; error?: (text: string) => void }
+          | undefined
+        if (!logger) return
+        if (level === 'warn') (logger.warn ?? logger.error)?.(message)
+        else (logger.info ?? logger.error)?.(message)
+      },
     })
     return { router, globals: takeoverGlobals(router) }
   }
