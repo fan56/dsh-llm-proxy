@@ -141,6 +141,21 @@ export const Config = z.object({
 
 const CONFIG_KEYS: ReadonlySet<string> = new Set(['enabled', 'systemMode', 'llmProxy'])
 
+/** Keys a single llmProxy entry may carry; anything else is a typo (or a
+ * field from another version) and fails loudly instead of being silently
+ * dropped — a misspelled `probeCooldown` must not quietly fall back to
+ * defaults while the user believes their tuning is live. */
+const ENTRY_KEYS: ReadonlySet<string> = new Set([
+  'match',
+  'proxy',
+  'probe',
+  'probeUrl',
+  'probeTimeoutMs',
+  'probeIntervalMs',
+  'probeCooldownMs',
+  'proxyCandidates',
+])
+
 function validateProxyUrl(proxy: string, index: number, label = 'proxy'): void {
   let parsed: URL
   try {
@@ -179,6 +194,9 @@ export function resolveConfig(config: ConfigInput | undefined): ResolvedConfig {
     throw new Error('dsh-llm-proxy: config.systemMode must be "env" or "off"')
   }
   const entries = (config?.llmProxy ?? []).map((entry, index): LlmProxyEntry => {
+    for (const key of Object.keys(entry ?? {})) {
+      if (!ENTRY_KEYS.has(key)) throw new Error(`dsh-llm-proxy: config.llmProxy[${index}]: unknown key "${key}"`)
+    }
     if (typeof entry?.match !== 'string' || !entry.match.trim()) {
       throw new Error(`dsh-llm-proxy: config.llmProxy[${index}].match must be a non-empty string`)
     }
@@ -395,7 +413,7 @@ const SKILL_RESOURCE_BASE = {
 const SKILL_INVOCATION = { modelInvocable: true, userInvocable: true } as const
 
 /** Routing description; must stay identical to the SKILL.md frontmatter (asserted in tests). */
-const SKILL_DESCRIPTION = 'dsh 出站代理 / LLM 分流插件（@aiwayds/dsh-llm-proxy）使用指南。凡给 dsh 插件配置 HTTP 代理、LLM 出站分流，或排查代理网络问题时先读本指南：`dsh-llm-proxy` 插件配置（enabled/systemMode/llmProxy，设置页可改、免重启热更；旧 settings.yaml `dsh-llm-proxy:` 段启动时自动导入）、llmProxy match 规则、代理 407、CONNECT 挂起、socks5 报错（SOCKS 不支持）、NODE_USE_ENV_PROXY 等价替代。触发词：dsh 代理、HTTP 代理、LLM 分流、llmProxy、llm-proxy、407、CONNECT 挂起、SOCKS、HTTPS_PROXY、NO_PROXY、出站代理、NODE_USE_ENV_PROXY。'
+const SKILL_DESCRIPTION = 'dsh 出站代理 / LLM 分流插件（@aiwayds/dsh-llm-proxy）使用指南。凡给 dsh 插件配置 HTTP 代理、LLM 出站分流、热探测，或排查代理网络问题时先读本指南：`dsh-llm-proxy` 插件配置（enabled/systemMode/llmProxy，设置页可改、免重启热更；旧 settings.yaml `dsh-llm-proxy:` 段启动时自动导入）、llmProxy match 规则、代理 407、CONNECT 挂起、socks5 报错（SOCKS 不支持）、NODE_USE_ENV_PROXY 等价替代。触发词：dsh 代理、HTTP 代理、LLM 分流、llmProxy、llm-proxy、407、CONNECT 挂起、SOCKS、HTTPS_PROXY、NO_PROXY、出站代理、NODE_USE_ENV_PROXY、热探测、probe、probeTimeoutMs、候选代理。'
 
 const SKILL_CANDIDATE: SkillCandidate = {
   name: SKILL_PROVIDER_NAME,
@@ -460,6 +478,21 @@ export function stripFrontmatter(raw: string): string {
  *   schema defaults.
  * @param internals - injectable dispatcher factories for tests.
  */
+/**
+ * Log through the host logger keeping the receiver (Cordis LoggerService
+ * methods resolve `this`), never throwing: rejudge error paths run while
+ * keeping current routing, and a broken log sink must not mask that.
+ */
+function hostLogError(ctx: Context, message: string, arg: unknown): void {
+  const logger = (ctx as unknown as { logger?: { error?: unknown } }).logger
+  if (!logger || typeof logger.error !== 'function') return
+  try {
+    ;(logger.error as (format: string, value: unknown) => void).call(logger, message, arg)
+  } catch {
+    // Best effort only.
+  }
+}
+
 export const apply = Object.assign(
   function apply(ctx: Context, config: Config = Config({}), internals: ApplyInternals = {}): void {
     // `inject = ['skills']` guarantees the service exists on every real host;
@@ -485,12 +518,30 @@ export const apply = Object.assign(
         ?? ((proxyUrl) => withUndiciErrorListener(new undici.ProxyAgent(proxyUrl))),
       prober: internals.prober ?? probeViaProxy,
       logger: (level, message) => {
-        const logger = ctx.logger as unknown as
-          | { info?: (text: string) => void; warn?: (text: string) => void; error?: (text: string) => void }
-          | undefined
-        if (!logger) return
-        if (level === 'warn') (logger.warn ?? logger.error)?.(message)
-        else (logger.info ?? logger.error)?.(message)
+        // Cordis' LoggerService methods go through `this` (they resolve the
+        // named logger via `(this as any)()`), so they MUST be invoked with
+        // the logger as receiver — detaching them as `(logger.warn ?? …)?.()`
+        // throws `TypeError: this is not a function` on a real host. Use
+        // `%s` so a `%` in a URL can never be eaten by printf-style
+        // formatting, and never let a logging failure break routing.
+        try {
+          const logger = ctx.logger as unknown as
+            | { info?: unknown; warn?: unknown; error?: unknown }
+            | undefined
+          if (!logger) return
+          const call = (fn: unknown): boolean => {
+            if (typeof fn !== 'function') return false
+            ;(fn as (format: string, text: string) => void).call(logger, '%s', message)
+            return true
+          }
+          if (level === 'warn') {
+            if (!call(logger.warn)) call(logger.error)
+          } else if (!call(logger.info)) {
+            call(logger.error)
+          }
+        } catch {
+          // Best effort only.
+        }
       },
     })
     return { router, globals: takeoverGlobals(router) }
@@ -525,7 +576,8 @@ export const apply = Object.assign(
       })
     } catch (error) {
       if (failFast) throw error
-      ctx.logger?.error(
+      hostLogError(
+        ctx,
         'dsh-llm-proxy: ignoring invalid settings update, keeping current routing: %s',
         error instanceof Error ? error.message : String(error),
       )
@@ -547,10 +599,7 @@ export const apply = Object.assign(
       next = installLayer(policy)
     } catch (error) {
       if (failFast) throw error
-      ctx.logger?.error(
-        'dsh-llm-proxy: failed to rebuild routing, keeping current routing: %o',
-        error,
-      )
+      hostLogError(ctx, 'dsh-llm-proxy: failed to rebuild routing, keeping current routing: %o', error)
       return
     }
     const previous = active

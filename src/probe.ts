@@ -15,6 +15,7 @@
  * re-probe loop runs only while down, purely to notice recovery.
  */
 
+import { EventEmitter } from 'node:events'
 import * as undici from 'undici'
 
 /** Default per-probe deadline when an entry sets no `probeTimeoutMs`. */
@@ -48,9 +49,12 @@ const PROBE_TRIGGER_CODES: ReadonlySet<string> = new Set([
   'UND_ERR_HEADERS_TIMEOUT',
   'UND_ERR_BODY_TIMEOUT',
   'UND_ERR_SOCKET',
+  'UND_ERR_PRX_CONN',
+  'UND_ERR_PRX_TIMEOUT',
   'ETIMEDOUT',
   'ECONNREFUSED',
   'ECONNRESET',
+  'ECONNABORTED',
   'EPIPE',
   'EHOSTUNREACH',
   'ENETUNREACH',
@@ -60,19 +64,44 @@ const PROBE_TRIGGER_CODES: ReadonlySet<string> = new Set([
 
 const PROBE_TRIGGER_MESSAGE = /timeout|timed\s?out/i
 
+/** HTTP-status semantics carried in a message: the failure is an origin
+ * answer (408/504…), not a transport failure, so `timeout` in the text must
+ * NOT trigger a probe. */
+const HTTP_STATUS_MESSAGE = /\b(?:http[/\s.]*[45]\d{2}|(?:status|response(?:\s+status)?|code)[\s:]+[45]\d{2}|(?:408|504)\s+(?:request\s+)?(?:timeout|gateway\s+timeout)\b|gateway\s+timeout\b)/i
+
+/** ProxyAgent tunnel rejection: the proxy answered CONNECT with a non-200
+ * status — the proxy path itself is broken, so this DOES probe. */
+const PROXY_TUNNEL_RE = /Proxy response \((\d{3})\) !== 200 when HTTP Tunneling/
+
 /**
  * Whether a dispatch error looks like a timeout/connect failure that should
- * trigger one hot probe. Walks the `cause` chain (fetch-layer errors wrap
- * the undici error as their cause) and falls back to a message match for
- * errors that carry no machine-readable code.
+ * trigger one hot probe. Walks the error graph breadth-first over `cause`
+ * (fetch-layer errors wrap the undici error as their cause) and `errors`
+ * (`AggregateError` from dual-stack `net.connect`, whose top-level code is
+ * only the first address's and can hide an ECONNREFUSED behind it), with a
+ * WeakSet cycle guard. Falls back to a message match for errors that carry
+ * no machine-readable code — except messages that merely quote an HTTP
+ * status (408/504…), which describe an origin answer, not a transport
+ * failure.
  */
 export function isProbeTriggerError(error: unknown): boolean {
-  let current: unknown = error
-  for (let depth = 0; depth < 5 && current !== null && typeof current === 'object'; depth += 1) {
-    const record = current as { code?: unknown; message?: unknown; cause?: unknown }
+  const queue: unknown[] = [error]
+  const seen = new WeakSet<object>()
+  while (queue.length > 0) {
+    const current = queue.shift()
+    if (current === null || typeof current !== 'object') continue
+    if (seen.has(current)) continue
+    seen.add(current)
+    const record = current as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown }
     if (typeof record.code === 'string' && PROBE_TRIGGER_CODES.has(record.code)) return true
-    if (typeof record.message === 'string' && PROBE_TRIGGER_MESSAGE.test(record.message)) return true
-    current = record.cause
+    if (typeof record.message === 'string' && PROXY_TUNNEL_RE.test(record.message)) return true
+    if (
+      typeof record.message === 'string'
+      && PROBE_TRIGGER_MESSAGE.test(record.message)
+      && !HTTP_STATUS_MESSAGE.test(record.message)
+    ) return true
+    if (record.cause !== undefined) queue.push(record.cause)
+    if (Array.isArray(record.errors)) queue.push(...record.errors)
   }
   return false
 }
@@ -125,30 +154,66 @@ export function redactProxyUrl(proxyUrl: string): string {
 }
 
 /**
- * One probe attempt: issue a request to `probeUrl` through `dispatcher`
- * (the entry's own ProxyAgent) and report whether the proxy→target path
- * answered at all. Injectable in tests; production uses {@link probeViaProxy}.
+ * One probe attempt: issue a request to `probeUrl` headed for `proxyUrl` and
+ * report whether the proxy→target path answered at all. Injectable in tests;
+ * production uses {@link probeViaProxy}. The router decides the verdict per
+ * candidate and enforces `timeoutMs` (both via the signal and by racing).
  */
 export type Prober = (
   probeUrl: string,
-  dispatcher: undici.Dispatcher,
+  proxyUrl: string,
   signal: AbortSignal,
+  timeoutMs: number,
 ) => Promise<boolean>
 
 /**
- * Default prober: a HEAD request through the entry proxy. Any HTTP response
- * — whatever its status, including 401/403/404/5xx — proves the proxy path
- * reaches the provider; only a transport failure (connect refused/timeout,
- * TLS/socket error, abort at the probe deadline) counts as unhealthy.
+ * Default prober: a HEAD request to `probeUrl` through a FRESH, per-probe
+ * ProxyAgent. Any HTTP response — whatever its status, including
+ * 401/403/404/5xx — proves the proxy path reaches the provider; only a
+ * transport failure (connect refused/timeout, TLS/socket error, abort at
+ * the probe deadline) counts as unhealthy.
+ *
+ * A throwaway agent is deliberate: the shared long-lived ProxyAgent used for
+ * live traffic ignores the request `AbortSignal` while a CONNECT/TLS
+ * handshake is still in flight (undici only wires the abort callback after
+ * `onRequestStart`), so a proxy that accepts TCP and then hangs would pin a
+ * probe for the agent's 5-minute headers timeout. Configuring the timeouts
+ * on this agent helps, but undici's connect timers use a coarse (~500ms)
+ * resolution and its abort callback still cannot interrupt a hung CONNECT —
+ * the reliable kill-switch is `agent.destroy()` on an INDEPENDENT deadline
+ * owned here as well as on the incoming signal. Destroying a single-use agent
+ * tears down hung sockets immediately, so every phase — TCP connect, CONNECT
+ * tunnel, TLS, response heads — is bounded by `timeoutMs`.
  */
 export async function probeViaProxy(
   probeUrl: string,
-  dispatcher: undici.Dispatcher,
+  proxyUrl: string,
   signal: AbortSignal,
+  timeoutMs: number,
 ): Promise<boolean> {
-  try {
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_PROBE_TIMEOUT_MS
+  const agent = new undici.ProxyAgent({
+    uri: proxyUrl,
+    connectTimeout: budget,
+    headersTimeout: budget,
+    bodyTimeout: budget,
+  })
+  EventEmitter.prototype.on.call(agent, 'error', () => {})
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  let resolveStopped: (() => void) | undefined
+  const stopped = new Promise<false>((resolve) => { resolveStopped = (): void => resolve(false) })
+  const stop = (): void => {
+    // Destroying the single-use agent rejects the in-flight request even
+    // while undici is stuck in the CONNECT/TLS phase, where AbortSignal is
+    // ignored. `stopped` also releases the race without waiting for undici.
+    void agent.destroy().catch(() => {})
+    resolveStopped?.()
+  }
+  if (signal.aborted) stop()
+  else signal.addEventListener('abort', stop, { once: true })
+  const work = (async (): Promise<boolean> => {
     const response = await undici.request(probeUrl, {
-      dispatcher,
+      dispatcher: agent,
       method: 'HEAD',
       signal,
       headers: { 'user-agent': 'dsh-llm-proxy-probe', accept: '*/*' },
@@ -162,7 +227,21 @@ export async function probeViaProxy(
       // Best effort only; the verdict is already decided.
     }
     return true
+  })()
+  try {
+    deadline = setTimeout(stop, budget)
+    deadline.unref?.()
+    return await Promise.race([work, stopped])
   } catch {
     return false
+  } finally {
+    if (deadline !== undefined) clearTimeout(deadline)
+    signal.removeEventListener('abort', stop)
+    // Destroy (not close): a probe agent is single-use, and destroy tears
+    // down hung sockets immediately instead of draining them gracefully.
+    void agent.destroy().catch(() => {})
+    // The loser of the race keeps running in the background; swallow its
+    // verdict so it can never surface as an unhandled rejection.
+    work.catch(() => {})
   }
 }

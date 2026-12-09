@@ -29,7 +29,7 @@ import {
 } from './probe.ts'
 
 export { isProbeTriggerError, deriveProbeUrl, probeViaProxy, type Prober } from './probe.ts'
-export { DEFAULT_PROBE_COOLDOWN_MS } from './probe.ts'
+export { DEFAULT_PROBE_COOLDOWN_MS, DEFAULT_PROBE_INTERVAL_MS, DEFAULT_PROBE_TIMEOUT_MS } from './probe.ts'
 
 /** One configured routing entry: origin pattern plus its proxy URL. */
 export interface LlmProxyEntry {
@@ -114,6 +114,18 @@ function originToString(origin: unknown): string {
   if (origin instanceof URL) return origin.origin
   if (typeof origin === 'string') return origin
   return ''
+}
+
+const MAX_TIMER_MS = 2_147_483_647
+
+/** Router-level duration guard for programmatic use (resolveConfig already
+ * bounds config-file values): non-finite, non-positive, or overflowing
+ * timers fall back to the default instead of busy-looping or
+ * TimeoutOverflowWarning-ing. */
+function validDuration(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= MAX_TIMER_MS
+    ? value
+    : fallback
 }
 
 /**
@@ -205,6 +217,22 @@ class ProxyRouterDispatcher extends undici.Dispatcher {
   }
 
   dispatch(options: undici.Dispatcher.DispatchOptions, handler: undici.Dispatcher.DispatchHandler): boolean {
+    // A closed router must never mint a fresh ProxyAgent (nobody would ever
+    // close it). Fail the request through the handler, like a dead
+    // dispatcher would.
+    if (this.#closed) {
+      const err = new Error('dsh-llm-proxy: router is closed')
+      const controller = {
+        aborted: true,
+        paused: false,
+        reason: err,
+        abort() {},
+        pause() {},
+        resume() {},
+      } as unknown as undici.Dispatcher.DispatchController
+      queueMicrotask(() => handler.onResponseError?.call(handler, controller, err))
+      return false
+    }
     const decision = resolveRoute(this.#entries, originToString(options.origin))
     if (decision.kind === 'system') return this.#systemDispatcher.dispatch(options, handler)
     const entry = this.#entries[decision.index]
@@ -258,8 +286,12 @@ class ProxyRouterDispatcher extends undici.Dispatcher {
     if (!entry.probe || probeUrl === undefined) return
     const health = this.#healthFor(index)
     if (health.probing) return
+    // In-flight requests issued before the entry went down can still report
+    // transport failures afterwards; they must not re-probe — recovery is
+    // paced solely by the probeIntervalMs timer armed when down was set.
+    if (!force && health.down) return
     if (!force && Date.now() < health.cooldownUntil) return
-    const timeoutMs = entry.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
+    const timeoutMs = validDuration(entry.probeTimeoutMs, DEFAULT_PROBE_TIMEOUT_MS)
     // The run-level controller is only the close() kill-switch: it aborts
     // the whole probe run on router teardown. Each candidate gets its OWN
     // deadline derived from it (per-candidate budget), so one hanging
@@ -267,7 +299,21 @@ class ProxyRouterDispatcher extends undici.Dispatcher {
     const controller = new AbortController()
     health.probing = true
     health.abort = controller
-    void this.#runProbe(index, probeUrl, controller, timeoutMs)
+    this.#runProbe(index, probeUrl, controller, timeoutMs).catch((error: unknown) => {
+      this.#log(
+        'warn',
+        `dsh-llm-proxy: hot probe crashed entry[${index}]: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    })
+  }
+
+  /** Log routing must never break routing: a throwing sink is swallowed. */
+  #log(level: 'info' | 'warn', message: string): void {
+    try {
+      this.#logger?.(level, message)
+    } catch {
+      // Best effort only.
+    }
   }
 
   async #runProbe(
@@ -278,31 +324,55 @@ class ProxyRouterDispatcher extends undici.Dispatcher {
   ): Promise<void> {
     const entry = this.#entries[index]
     const health = this.#healthFor(index)
-    const intervalMs = entry.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS
-    const cooldownMs = entry.probeCooldownMs ?? DEFAULT_PROBE_COOLDOWN_MS
+    const intervalMs = validDuration(entry.probeIntervalMs, DEFAULT_PROBE_INTERVAL_MS)
+    const cooldownMs = validDuration(entry.probeCooldownMs, DEFAULT_PROBE_COOLDOWN_MS)
     // Candidate chain: configured proxy first (always), then any
-    // proxyCandidates in order. The first healthy candidate wins and
-    // becomes the entry's live proxy; a prober that throws counts as
-    // unhealthy for that candidate (same verdict as a false return).
-    const chain = [entry.proxy, ...(entry.proxyCandidates ?? [])]
+    // proxyCandidates in order, deduplicated (a repeated URL must not be
+    // probed twice — that would just double the wait on a dead proxy). The
+    // first healthy candidate wins and becomes the entry's live proxy; a
+    // prober that throws counts as unhealthy for that candidate (same
+    // verdict as a false return).
+    const chain = [...new Set([entry.proxy, ...(entry.proxyCandidates ?? [])])]
     let winner: string | undefined
     for (const candidate of chain) {
       if (runController.signal.aborted) break
       // Per-candidate deadline: fresh AbortController per candidate,
-      // aborted either by its own timer or when the run is torn down.
+      // aborted either by its own timer or when the run is torn down. The
+      // prober is RACED against that abort rather than trusted to honor it
+      // — undici's ProxyAgent ignores AbortSignal while a CONNECT/TLS
+      // handshake is in flight, so only the race bounds every phase.
       const candidateController = new AbortController()
-      const onRunAbort = () => candidateController.abort()
+      const onRunAbort = (): void => candidateController.abort()
       runController.signal.addEventListener('abort', onRunAbort, { once: true })
       const deadline = setTimeout(() => candidateController.abort(), timeoutMs)
       deadline.unref?.()
+      let resolveAborted: (() => void) | undefined
+      const aborted = new Promise<false>((resolve) => {
+        resolveAborted = (): void => resolve(false)
+        if (candidateController.signal.aborted) resolveAborted()
+        else candidateController.signal.addEventListener('abort', resolveAborted, { once: true })
+      })
+      // Verdict must pass through untouched: only a rejection (or the abort
+      // race below) maps to false — mapping any resolve to true would mark
+      // every candidate healthy and the entry could never go down.
+      const attempt = Promise.resolve()
+        .then(() => this.#prober(probeUrl, candidate, candidateController.signal, timeoutMs))
+        .then((verdict) => verdict === true, () => false)
       let healthy = false
       try {
-        healthy = await this.#prober(probeUrl, this.#proxyFor(candidate), candidateController.signal)
+        healthy = await Promise.race([attempt, aborted])
       } catch {
         healthy = false
       } finally {
+        // The loser of the race keeps running in the background (its agent
+        // is destroyed on abort); swallow its verdict so it can never
+        // surface as an unhandled rejection.
+        attempt.catch(() => {})
         clearTimeout(deadline)
         runController.signal.removeEventListener('abort', onRunAbort)
+        if (resolveAborted !== undefined) {
+          candidateController.signal.removeEventListener('abort', resolveAborted)
+        }
       }
       if (healthy) {
         winner = candidate
@@ -326,24 +396,22 @@ class ProxyRouterDispatcher extends undici.Dispatcher {
       // governed by probeCooldownMs only — probeIntervalMs paces just the
       // down-state recovery re-probes below.
       health.cooldownUntil = Date.now() + cooldownMs
+      // State is fully settled above; only now is it safe to log.
       const via = `${probeUrl} via ${redactProxyUrl(winner)}`
       if (wasDown) {
-        this.#logger?.('info', `dsh-llm-proxy: hot probe recovered entry[${index}] (${via}); proxy routing resumed`)
+        this.#log('info', `dsh-llm-proxy: hot probe recovered entry[${index}] (${via}); proxy routing resumed`)
+      } else if (switched && winner !== entry.proxy) {
+        this.#log('info', `dsh-llm-proxy: hot probe switched entry[${index}] to fallback proxy (${via})`)
       } else if (switched) {
-        this.#logger?.('info', `dsh-llm-proxy: hot probe switched entry[${index}] to fallback proxy (${via})`)
+        this.#log('info', `dsh-llm-proxy: hot probe switched entry[${index}] back to primary proxy (${via})`)
       }
       return
     }
     const wasDown = health.down
     health.down = true
     health.cooldownUntil = 0
-    if (!wasDown) {
-      const chainText = chain.map((candidate) => redactProxyUrl(candidate)).join(', ')
-      this.#logger?.(
-        'warn',
-        `dsh-llm-proxy: hot probe failed entry[${index}] (${probeUrl} via [${chainText}]); falling back to system routing until a re-probe succeeds`,
-      )
-    }
+    // Arm recovery BEFORE logging: a throwing log sink must never strand
+    // the entry in `down` with no timer to notice the proxy coming back.
     // Recovery is the only periodic part: while down, re-probe on the entry
     // interval so a proxy that comes back (VPN app reopened, port freed and
     // rebound) is picked up without a restart or config edit.
@@ -353,6 +421,13 @@ class ProxyRouterDispatcher extends undici.Dispatcher {
       this.#triggerProbe(index, true)
     }, intervalMs)
     health.timer.unref?.()
+    if (!wasDown) {
+      const chainText = chain.map((candidate) => redactProxyUrl(candidate)).join(', ')
+      this.#log(
+        'warn',
+        `dsh-llm-proxy: hot probe failed entry[${index}] (${probeUrl} via [${chainText}]); falling back to system routing until a re-probe succeeds`,
+      )
+    }
   }
 
   /** Stop all probe timers and abort in-flight probes (router closing). */
@@ -373,7 +448,17 @@ class ProxyRouterDispatcher extends undici.Dispatcher {
 
   async close(): Promise<void> {
     this.#stopProbing()
-    await Promise.all(this.#owned().map((dispatcher) => dispatcher.close()))
+    // Bound the wait: a dispatcher with a hung CONNECT/TLS handshake (dead
+    // proxy, black-holed tunnel) must not hold close() hostage. In-flight
+    // probe agents destroy themselves on abort; live connections keep
+    // draining in the background after we stop waiting.
+    await Promise.race([
+      Promise.all(this.#owned().map((dispatcher) => dispatcher.close().catch(() => {}))),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2000)
+        timer.unref?.()
+      }),
+    ])
   }
 
   async destroy(): Promise<void> {
