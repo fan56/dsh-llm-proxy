@@ -137,18 +137,16 @@ test('real Cordis logger: probe failure and recovery log through the real receiv
   ctx.provide('settings', { on: () => () => {} })
   const logger = ctx.logger
   assert.ok(logger, 'real Context must expose a logger')
+  // Collect from a REAL Cordis exporter sink — do NOT patch logger.warn/info.
+  // The plugin logs via `fn.call(logger, '%s', message)`; a detached call
+  // throws `TypeError: this is not a function` inside Cordis' LoggerService
+  // before any exporter ever sees a message. Checking `typeof this` in a
+  // patched method would pass even for a detached call (sloppy mode), so it
+  // cannot prove the fix. A real export is the observable proof.
   const seen = []
-  for (const level of ['warn', 'info']) {
-    const orig = logger[level]
-    // Cordis LoggerService is a callable instance: prototype methods invoke
-    // `this()`, so a detached call throws TypeError. Recording `typeof this`
-    // proves the receiver survived (it may be the callable wrapper rather
-    // than the same object identity as the ctx.logger accessor).
-    logger[level] = function (...args) {
-      seen.push({ level, thisIsFunction: typeof this === 'function', args })
-      return orig.apply(this, args)
-    }
-  }
+  const disposeExporter = logger.exporter({
+    export: (message) => { seen.push({ type: message.type, args: message.args }) },
+  })
   const config = {
     enabled: { get: () => true },
     systemMode: { get: () => 'env' },
@@ -171,17 +169,16 @@ test('real Cordis logger: probe failure and recovery log through the real receiv
     // recovery interval so the forced re-probe fires and logs "recovered".
     await new Promise((r) => setTimeout(r, 1150))
     await settle()
-    const warns = seen.filter((s) => s.level === 'warn')
-    const infos = seen.filter((s) => s.level === 'info')
-    assert.ok(warns.length >= 1, 'warn must reach the real logger')
-    assert.ok(warns.every((s) => s.thisIsFunction), 'logger methods must keep their callable receiver')
+    const warns = seen.filter((m) => m.type === 'warn')
+    const infos = seen.filter((m) => m.type === 'info')
+    assert.ok(warns.length >= 1, 'warn must be delivered to the real Cordis exporter')
     assert.ok(String(warns[0].args[1]).includes('hot probe failed'))
-    assert.ok(infos.length >= 1 && infos.every((s) => s.thisIsFunction), 'recovery info must keep callable receiver')
+    assert.ok(infos.length >= 1, 'recovery info must be delivered to the real Cordis exporter')
     assert.ok(String(infos.at(-1).args[1]).includes('recovered'))
   } finally {
+    await disposeExporter?.()
     // Cordis effects live on the context fiber; ctx.fiber.dispose() runs the
     // plugin's registered cleanup (restore globals + close routers).
     await ctx.fiber.dispose()
-    for (const level of ['warn', 'info']) delete logger[level]
   }
 })

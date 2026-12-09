@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-10
+
+### Fixed
+
+- **Two hot-probe regression tests in 0.10.0 did not actually bind the fixes they claimed to guard.** Review of the pre-change baseline found that (a) the down-state re-probe-storm test passed on the unfixed `router.ts` because it dispatched its "late" requests only after the entry was already down, so they took the system-dispatcher branch and never reached the probe-wrapped handler; and (b) the real-Cordis-logger test patched `logger.warn`/`logger.info` and asserted `typeof this === 'function'`, which also holds for a detached call in sloppy mode. The first test now dispatches all in-flight requests while the entry is up, holds their handlers, and fails them after `down=true` — a mutation removing the `!force && health.down` guard makes it fail (2 probes instead of 1). The second now collects from a real `ctx.logger.exporter()` sink — a mutation restoring the detached call makes it fail because no warn/info message is ever delivered. 0.10.0's production fixes are unchanged; only the tests (and this release note) differ.
+
 ## [0.10.0] - 2026-12-10
 
 ### Fixed

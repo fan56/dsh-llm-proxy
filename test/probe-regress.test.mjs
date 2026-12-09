@@ -48,33 +48,58 @@ function coded(code, message = code) {
 }
 const TIMEOUT = () => coded('UND_ERR_CONNECT_TIMEOUT', 'connect timeout')
 
-// #3 — once an entry is down, late failures of requests that were already in
-// flight must not re-probe; recovery is paced only by probeIntervalMs.
+// #3 — requests dispatched WHILE the entry is up but whose failures arrive
+// AFTER the probe has marked it down must not trigger a re-probe storm.
+// Crucially, those requests carry the wrapped handler from the up state; a
+// naive `#triggerProbe` without the `!force && health.down` guard re-probes
+// once per late failure. (A test that dispatches only AFTER down already
+// takes the system-dispatcher branch on the pre-fix code, so it would pass
+// even with the guard removed — that was the original false green.)
 test('#3 down state ignores late in-flight failures (no re-probe storm)', async () => {
   const llm = new Scripted('llm')
+  const sys = new Scripted('sys')
   const counter = { inFlight: 0, calls: [] }
   const router = createProxyRouterDispatcher(
     [{ match: 'api.example.com', proxy: PRIMARY, probe: true, probeIntervalMs: 60 }],
-    { systemDispatcher: new Scripted('sys'), proxyFactory: () => llm, prober: counting(counter, async () => false) },
+    { systemDispatcher: sys, proxyFactory: () => llm, prober: counting(counter, async () => false) },
   )
-  llm.onDispatch = (_o, h) => h.onResponseError?.({}, TIMEOUT())
   const handler = { onResponseError() {} }
-  router.dispatch(GET('https://api.example.com'), handler)
+  // All four requests are dispatched WHILE the entry is up, so each one
+  // carries the probe-wrapped handler. We hold their error callbacks and fire
+  // them later, one by one, after the first one has driven the entry down.
+  const held = []
+  llm.onDispatch = (_o, h) => { held.push(h) }
+  for (let i = 0; i < 4; i += 1) router.dispatch(GET('https://api.example.com'), handler)
+  await tick()
+  assert.equal(held.length, 4, 'all requests must be dispatched through the proxy while up')
+  assert.equal(sys.calls.length, 0, 'no request took the system fallback while up')
+
+  // Fire the FIRST held failure: a trigger error that starts one probe and
+  // marks the entry down.
+  held[0].onResponseError?.({}, TIMEOUT())
   await settle(counter)
-  const n = counter.calls.length
-  assert.equal(n, 1)
-  // Requests issued before "down" now report ECONNREFUSED one by one.
-  llm.onDispatch = (_o, h) => h.onResponseError?.({}, coded('ECONNREFUSED', 'refused'))
-  for (let i = 0; i < 3; i += 1) router.dispatch(GET('https://api.example.com'), handler)
+  assert.equal(counter.calls.length, 1, 'first failure triggers exactly one probe')
+
+  // Now the entry is down. Fire the remaining three held failures — they are
+  // genuinely in-flight requests issued before down, whose errors arrive
+  // afterwards through the up-state wrapped handlers. This is exactly the
+  // re-probe storm the guard must prevent.
+  const downStateProbeCount = counter.calls.length
+  for (let i = 1; i < held.length; i += 1) {
+    held[i].onResponseError?.({}, coded('ECONNREFUSED', 'refused'))
+  }
   await settle(counter)
-  assert.equal(counter.calls.length, n, 'late failures must not trigger a probe while down')
+  assert.equal(
+    counter.calls.length, downStateProbeCount,
+    'late in-flight failures after down must not trigger any re-probe',
+  )
+
   // Recovery is paced solely by probeIntervalMs (60ms here): after ~130ms
   // exactly TWO forced re-probes have fired (at ~60ms and ~120ms), not one
-  // per each of the 3 late failures. The important assertion above is that
-  // the 3 late failures added zero probes; here we only assert pacing.
+  // per late failure.
   await sleep(130)
   await settle(counter)
-  assert.equal(counter.calls.length, n + 2, 'recovery re-probes are interval-paced, not failure-paced')
+  assert.equal(counter.calls.length, downStateProbeCount + 2, 'recovery re-probes are interval-paced, not failure-paced')
   await router.close()
 })
 
