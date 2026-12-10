@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-10
+
+### Changed
+
+- 0.10.1 内容不变，改为经 GitHub Actions（tag 触发）发布以带 npm provenance；0.9.0–0.10.1 为本地直发，无 provenance。
+
 ## [0.10.1] - 2026-12-10
 
 ### Fixed
