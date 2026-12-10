@@ -7,9 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-10
+
+### Changed
+
+- 0.10.1 内容不变，改为经 GitHub Actions（tag 触发）发布以带 npm provenance；0.9.0–0.10.1 为本地直发，无 provenance。
+
+## [0.10.1] - 2026-12-10
+
+### Fixed
+
+- **Two hot-probe regression tests in 0.10.0 did not actually bind the fixes they claimed to guard.** Review of the pre-change baseline found that (a) the down-state re-probe-storm test passed on the unfixed `router.ts` because it dispatched its "late" requests only after the entry was already down, so they took the system-dispatcher branch and never reached the probe-wrapped handler; and (b) the real-Cordis-logger test patched `logger.warn`/`logger.info` and asserted `typeof this === 'function'`, which also holds for a detached call in sloppy mode. The first test now dispatches all in-flight requests while the entry is up, holds their handlers, and fails them after `down=true` — a mutation removing the `!force && health.down` guard makes it fail (2 probes instead of 1). The second now collects from a real `ctx.logger.exporter()` sink — a mutation restoring the detached call makes it fail because no warn/info message is ever delivered. 0.10.0's production fixes are unchanged; only the tests (and this release note) differ.
+
+## [0.10.0] - 2026-12-10
+
+### Fixed
+
+- **Hot-probe logger detached from its Cordis receiver (blocking).** `ctx.logger.warn/info` are Cordis `LoggerService` prototype methods that call `this()`; detaching them threw `TypeError: this is not a function` on a real host on the first probe failure/recovery, and the unhandled rejection from `#runProbe` could crash the process. Logs now invoke the methods with the logger as receiver, use `%s` so URLs with `%` cannot be eaten by printf formatting, and `router.#log()` swallows a throwing sink. Verified with a real `Context` + real `ctx.logger` (`test/probe-real.test.mjs`).
+- **Probe timeout did not bound HTTPS CONNECT/TLS hangs (blocking).** Undici 8.9.0 ignores the request `AbortSignal` while a CONNECT/TLS handshake is pending and its connect timers have ~500ms resolution; a proxy that accepts TCP then black-holes the tunnel could pin `probeTimeoutMs` for 10s–300s and block candidate failover/recovery. `probeViaProxy` now uses a fresh single-use `ProxyAgent` per probe and owns an independent deadline that calls `agent.destroy()` (the reliable kill-switch), racing it against the request so every phase — TCP, CONNECT, TLS, heads — is bounded. Verified with real local TCP stubs for dead port, CONNECT hang, TLS hang, and an HTTP 503 through a working forward proxy (`test/probe-real.test.mjs`).
+- **Down-state in-flight failures caused re-probe storms.** Late transport errors from requests issued before the entry went down bypassed `probeIntervalMs` and repeatedly retriggered the probe. `#triggerProbe` now ignores non-forced triggers while down; recovery is paced solely by the interval timer.
+- **Dual-stack `AggregateError` hid connection failures.** `isProbeTriggerError` now walks `cause` and `AggregateError.errors` breadth-first with a cycle guard, recognizes proxy tunnel 5xx rejections and the missing `ECONNABORTED` / `UND_ERR_PRX_CONN` codes, and excludes messages that merely quote an HTTP 4xx/5xx status (408/504/…) from the timeout-text fallback.
+- **False-green tests and missing real-chain coverage.** Rewrote the tautological in-flight/close assertion, made the cooldown-vs-interval test distinguish the two, added real undici ProxyAgent + real Cordis logger integration tests, and added `test/probe-regress.test.mjs` with 8 targeted regressions.
+- **Candidate-chain / numeric / closed-router edge cases.** Candidate URLs are deduplicated; `validDuration` guards non-finite, non-positive, and overflowing durations in the programmatic router API; `dispatch()` after `close()` fails via `onResponseError` without minting a new `ProxyAgent`.
+- **Unknown `llmProxy` entry keys silently ignored.** `resolveConfig` now rejects unknown keys at startup (e.g. a misspelled `probeCooldown`) instead of quietly falling back to defaults.
+- **Misleading recovery/failover log wording (nit).** Switching back to the configured primary proxy now logs "back to primary proxy" instead of "to fallback proxy".
+
 ### Added
 
-- **npm packaged upgrade regression test** (`test/packaged-upgrade.test.mjs`) — installs the published baseline release and upgrades it to the locally packed tarball, asserting the published manifest carries no `preinstall`/`install`/`postinstall` hook, that the upgrade emits no pnpm 11 unapproved-build report, and that the bundle patch and plugin entry still ship — the npm upgrade path regression for pnpm 11 `strictDepBuilds` (see dsh-subagent-registry#10).
+- `test/probe-regress.test.mjs` and `test/probe-real.test.mjs`, wired into `npm test` (58 → 71 tests), plus a standalone `hot-probe.html` explaining the repaired mechanism.
 
 ## [0.8.1] - 2026-11-13
 

@@ -1,6 +1,6 @@
 ---
 name: dsh-llm-proxy-config
-description: "dsh 出站代理 / LLM 分流插件（@aiwayds/dsh-llm-proxy）使用指南。凡给 dsh 插件配置 HTTP 代理、LLM 出站分流，或排查代理网络问题时先读本指南：`dsh-llm-proxy` 插件配置（enabled/systemMode/llmProxy，设置页可改、免重启热更；旧 settings.yaml `dsh-llm-proxy:` 段启动时自动导入）、llmProxy match 规则、代理 407、CONNECT 挂起、socks5 报错（SOCKS 不支持）、NODE_USE_ENV_PROXY 等价替代。触发词：dsh 代理、HTTP 代理、LLM 分流、llmProxy、llm-proxy、407、CONNECT 挂起、SOCKS、HTTPS_PROXY、NO_PROXY、出站代理、NODE_USE_ENV_PROXY。"
+description: "dsh 出站代理 / LLM 分流插件（@aiwayds/dsh-llm-proxy）使用指南。凡给 dsh 插件配置 HTTP 代理、LLM 出站分流、热探测，或排查代理网络问题时先读本指南：`dsh-llm-proxy` 插件配置（enabled/systemMode/llmProxy，设置页可改、免重启热更；旧 settings.yaml `dsh-llm-proxy:` 段启动时自动导入）、llmProxy match 规则、代理 407、CONNECT 挂起、socks5 报错（SOCKS 不支持）、NODE_USE_ENV_PROXY 等价替代。触发词：dsh 代理、HTTP 代理、LLM 分流、llmProxy、llm-proxy、407、CONNECT 挂起、SOCKS、HTTPS_PROXY、NO_PROXY、出站代理、NODE_USE_ENV_PROXY、热探测、probe、probeTimeoutMs、候选代理。"
 ---
 
 # dsh-llm-proxy 使用指南（LLM 分流代理）
@@ -63,6 +63,48 @@ LLM 列表命中 > SYSTEM proxy（env 语义）> 直连
 
 **proxy 仅支持 http:// 与 https://**（undici ProxyAgent 限制）；`socks5://` 等在启动校验
 时直接报错（fail-fast）：**SOCKS 不支持**。
+
+## 热探测（可选，条目级）
+
+代理进程退出、端口被占/释放、CONNECT 隧道挂起时，普通请求会一直撞死代理直到人工改配置或重启。
+条目加 `probe: true` 后，插件会在**连接类错误触发时**自动探活并临时改路，**无需重启**：
+
+```yaml
+- id: dsh-llm-proxy
+  config:
+    llmProxy:
+      - match: "api.example.com"
+        proxy: "http://127.0.0.1:7890"
+        probe: true
+        probeUrl: "https://api.example.com/"   # 可选；默认从 match 推导
+        probeTimeoutMs: 5000                   # 100–60000，默认 5000
+        probeIntervalMs: 30000                 # 1000–300000，默认 30000（仅 down 态）
+        probeCooldownMs: 30000                 # 1000–300000，默认 30000（仅 up 态）
+        proxyCandidates:                       # 可选；按顺序探测，首个健康者接管
+          - "http://127.0.0.1:7891"
+```
+
+**触发条件**：超时 / 连接类错误（`UND_ERR_CONNECT_TIMEOUT`、`ECONNREFUSED`、`ECONNRESET`、
+`ECONNABORTED`、`ETIMEDOUT`、`UND_ERR_PRX_CONN` 等，`AggregateError.errors` 也会遍历），
+以及代理对 HTTPS CONNECT 返回 5xx。**不会触发**：源站返回的 HTTP 4xx/5xx（含 408/504），
+即使错误消息含 `timeout`。
+
+**工作机制**：
+
+1. 请求经该条目代理失败且是触发类错误 → 启动**一次**探测（HEAD 请求经同一代理到
+   `probeUrl`）；任何 HTTP 响应（哪怕 401/403/5xx）都算代理链路健康。
+2. 探测成功 → 路由不变，进入 `probeCooldownMs` 冷却，避免抖动源站每请求一探针；
+   若探测到的是候选项，则切到该候选项并记日志。
+3. 探测失败 → 条目标记 **down**，后续该条目流量自动回退到 system dispatcher（`env`
+   语义或 `systemMode: off` 时的直连），并按 `probeIntervalMs` 周期重探；恢复成功即
+   切回条目代理并记日志。down 态期间，旧在途请求的迟到失败**不会**再次触发探针。
+4. 探针使用**一次性 ProxyAgent**并自带独立 deadline（`agent.destroy()` 兜底），
+   HTTPS `CONNECT`/TLS 黑洞也在 `probeTimeoutMs` 内失败；候选链去重后按顺序逐个
+   探测，每个候选独立预算，不会互相饿死。
+
+**配置边界与容错**：未知条目键（如把 `probeCooldownMs` 写成 `probeCooldown`）**启动即报错**；
+数值越界或 `probe` 非布尔值同样启动报错；`probe: true` 但 `match` 无法推导出 URL 时
+必须显式写 `probeUrl`。日志中代理 URL 的 userinfo 一律脱敏为 `***@host`。
 
 ## 排障清单
 

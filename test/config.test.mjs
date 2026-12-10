@@ -74,7 +74,7 @@ test('Config({...}) carries the given values through live volatile references', 
   })
   assert.equal(config.enabled.get(), false)
   assert.equal(config.systemMode.get(), 'off')
-  assert.deepEqual([...config.llmProxy.get()], [{ match: 'a.com', proxy: 'http://127.0.0.1:7890' }])
+  assert.deepEqual([...config.llmProxy.get()], [{ match: 'a.com', proxy: 'http://127.0.0.1:7890', proxyCandidates: [] }])
   // Snapshots are deep-frozen, mirroring the host's volatile reference protocol.
   assert.equal(Object.isFrozen(config.llmProxy.get()), true)
 })
