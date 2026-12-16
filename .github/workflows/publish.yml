@@ -21,9 +21,6 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
-      # Gate the release on the same checks CI runs per push.
-      - name: Typecheck
-        run: npm run check
       # HOST_CLOSURE_ASSERT (oldfox round 3 / A): pinned rc.2 host closure is a fail-closed release gate.
       # Same semantics as ci.yml's host install; never floats on dist-tags, never falls back.
       - name: Install dsh CLI (pinned 0.3.0-rc.2; wave closure, no fallback)
@@ -74,6 +71,10 @@ jobs:
           console.log('HOST_CLOSURE_ASSERT: PASS')
           NODE
 
+
+      # Gate the release on the same checks CI runs per push (after the closure assertion, oldfox round 4 B).
+      - name: Typecheck
+        run: npm run check
 
       - name: Test
         run: npm test
