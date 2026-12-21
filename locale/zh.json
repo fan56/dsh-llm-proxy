@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "dsh-llm-proxy",
-    "description": "系统代理（env）与基于进程级 undici 路由 dispatcher 的 LLM 流量分流代理。"
+    "description": "LLM 流量按域名分流到指定代理，其余走系统代理。",
+    "detail": "detail/DETAIL.zh.md"
   }
 }
