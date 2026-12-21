@@ -1,5 +1,12 @@
-<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
-  <path d="M12 3.5 20.5 12 12 20.5 3.5 12Z"/>
-  <path d="M1.5 12h2M20.5 12h2"/>
-  <circle cx="12" cy="12" r="1.2"/>
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="llm-proxy-diamond" x1="18" y1="6" x2="18" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6BC3FF" />
+      <stop offset="1" stop-color="#445CE6" />
+    </linearGradient>
+  </defs>
+  <path d="M4.5 18H9M27 18H31.5" stroke="#4FE3D6" stroke-width="2.8" stroke-linecap="round" />
+  <path d="M18 6.5L29.5 18L18 29.5L6.5 18L18 6.5Z" fill="url(#llm-proxy-diamond)" fill-opacity="0.92" />
+  <circle cx="18" cy="18" r="3.4" fill="#FFFFFF" />
+  <circle cx="18" cy="18" r="1.4" fill="#445CE6" />
 </svg>
