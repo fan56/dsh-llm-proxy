@@ -1,7 +1,7 @@
 {
   "name": "@aiwayds/dsh-llm-proxy",
   "version": "0.10.4",
-  "description": "dsh plugin: SYSTEM proxy (env) + LLM traffic-splitting proxy via a process-global undici routing dispatcher",
+  "description": "Route LLM traffic through per-host proxies; everything else follows the system proxy.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -31,7 +31,8 @@
     "src",
     "skills",
     "icon.svg",
-    "locale/*.json"
+    "locale/*.json",
+    "detail"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
