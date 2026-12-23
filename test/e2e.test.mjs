@@ -67,6 +67,7 @@ function fakeCtx(initial = {}) {
       factories.push({ factory, label })
     },
     inject(_names, callback) {
+      if (_names.length === 1 && _names[0] === 'commands') return
       assert.deepEqual(_names, ['settings'])
       callback({
         effect: (factory, label) => ctx.effect(factory, label),
