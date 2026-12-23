@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.8] - 2026-12-23
+
+### Added
+- **Optional Tier-A `ctx.uiSurface` integration (ADR-0015)** (`src/ui-surface.ts`):
+  - Zero new runtime dependencies; structural typing only with `forPlugin('@aiwayds/dsh-llm-proxy')` scoping and guarded Cordis 4 direct property access.
+  - Right-aligned status pill (`proxy`) showing enabled/rule count state.
+  - Overview panel (`overview`, title `LLM Proxy`) displaying system proxy env settings (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`) and `llmProxy` routing rules (kv + table) with a `refresh` action.
+  - All proxy URLs, candidate URLs, and probe URLs are redacted before rendering.
+  - Optional `/llm-proxy [ui]` command registered via `ctx.inject(['commands'], ...)` opens the panel when active, or returns a redacted plain-text summary otherwise.
+  - Safe no-op handle when `ctx.uiSurface` is absent; clean dispose on unload.
+  - Unit tests in `test/ui-surface.test.mjs` wired into `npm test`.
+
 ## 0.10.4 (2026-12-15)
 
 ### Changed

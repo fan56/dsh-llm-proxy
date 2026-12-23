@@ -59,10 +59,34 @@ import * as undici from 'undici'
 import { deepEqualJson } from './deep-equal.ts'
 import { deriveProbeUrl, probeViaProxy, redactProxyUrl, type Prober } from './probe.ts'
 import { createProxyRouterDispatcher, withUndiciErrorListener, type LlmProxyEntry } from './router.ts'
+import {
+  mountUiSurface,
+  formatProxySummary,
+  type MountedUiSurface,
+  type ProxyUiSnapshot,
+} from './ui-surface.ts'
 
 export { matchOrigin } from './match.ts'
 export { createProxyRouterDispatcher, resolveRoute, type LlmProxyEntry, type RouteDecision, type Prober } from './router.ts'
 export { redactProxyUrl, isProbeTriggerError, deriveProbeUrl } from './probe.ts'
+export {
+  buildProxyPanelBlocks,
+  buildProxyStatusSpec,
+  formatProxySummary,
+  mountUiSurface,
+  resolveUiSurface,
+} from './ui-surface.ts'
+export type {
+  MountedUiSurface,
+  ProxyUiSnapshot,
+  UiActionSpec,
+  UiBlockSpec,
+  UiDisposable,
+  UiPanelRegistration,
+  UiStatusSpec,
+  UiSurfaceLike,
+  UiTone,
+} from './ui-surface.ts'
 
 export const name = 'dsh-llm-proxy'
 
@@ -505,6 +529,20 @@ export const apply = Object.assign(
     let active: ActiveLayer | undefined
     let activePolicy: ResolvedConfig | undefined
     let effectRegistered = false
+    let ui: MountedUiSurface | undefined
+
+    const getUiSnapshot = (): ProxyUiSnapshot => {
+      if (activePolicy !== undefined) return activePolicy
+      try {
+        return resolveConfig({
+          enabled: config.enabled.get(),
+          systemMode: config.systemMode.get(),
+          llmProxy: config.llmProxy.get(),
+        })
+      } catch {
+        return { enabled: false, systemMode: 'env', llmProxy: [] }
+      }
+    }
 
   function installLayer(policy: ResolvedConfig): ActiveLayer {
     const systemDispatcher =
@@ -592,6 +630,7 @@ export const apply = Object.assign(
       active = undefined
       activePolicy = policy
       if (current) teardownLayer(current)
+      ui?.refresh()
       return
     }
     let next: ActiveLayer
@@ -607,6 +646,7 @@ export const apply = Object.assign(
     activePolicy = policy
     ensureDisposeEffect()
     if (previous) teardownLayer(previous)
+    ui?.refresh()
   }
 
   // Start immediately with the resolved entry config so the plugin works even
@@ -614,6 +654,13 @@ export const apply = Object.assign(
   // present, settings edits arrive as in-place reference swaps announced by
   // the document-updated event, and subsequent edits hot-publish here.
   rejudge(true)
+  ui = mountUiSurface({ ctx, getSnapshot: getUiSnapshot })
+  if (ui.active) {
+    const mountedUi = ui
+    ctx.effect(() => () => {
+      mountedUi.dispose()
+    }, 'dsh-llm-proxy: dispose ui surface')
+  }
   // Optional-settings consumer wiring. dsh-settings 0.1.7 deleted
   // SettingsProvider/installSection: the plugin's static Config schema
   // (attached to this function below) is the declaration, volatile-only
@@ -626,5 +673,46 @@ export const apply = Object.assign(
       if (ns !== ENTRY_ID) return
       rejudge(false)
     })
+  })
+  // Optional `/llm-proxy [ui]` command: opens the Tier-A panel when
+  // `ctx.uiSurface` is active, or returns a redacted text summary otherwise.
+  ctx.inject(['commands'], (cctx) => {
+    const host = cctx as unknown as {
+      get?(name: string): unknown
+      commands?: { register?: (def: unknown) => unknown }
+      effect?: (factory: () => unknown, label?: string) => unknown
+    }
+    let commands: { register?: (def: unknown) => unknown } | undefined
+    try {
+      commands = (host.get?.('commands') ?? host.commands) as { register?: (def: unknown) => unknown } | undefined
+    } catch {
+      return
+    }
+    if (!commands || typeof commands.register !== 'function') return
+    const register = () => commands!.register!({
+      name: 'llm-proxy',
+      description: 'Show LLM Proxy status and routing rules panel',
+      input: { hint: '[ui]' },
+      handler: async (invocation: { rawInput?: string }) => {
+        const raw = (invocation.rawInput ?? '').trim().toLowerCase()
+        if (raw === '' || raw === 'ui' || raw === 'panel') {
+          if (ui?.active) {
+            ui.openPanel()
+            return { kind: 'success', text: 'Opened LLM Proxy panel.' }
+          }
+          return { kind: 'success', text: formatProxySummary(getUiSnapshot()) }
+        }
+        return { kind: 'error', text: `Unknown subcommand "${raw}". Usage: /llm-proxy [ui]` }
+      },
+    })
+    try {
+      if (typeof host.effect === 'function') {
+        host.effect(register, 'dsh-llm-proxy: /llm-proxy command')
+      } else {
+        register()
+      }
+    } catch {
+      // Optional command registration must never disrupt proxy routing.
+    }
   })
 }, { Config })
