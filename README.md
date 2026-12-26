@@ -6,7 +6,6 @@
   **进程级 LLM 分流代理：LLM 流量按列表走指定代理，其余流量走系统代理（启动环境变量），都没配则直连。**
 
   [![npm](https://img.shields.io/npm/v/@aiwayds/dsh-llm-proxy.svg?label=npm)](https://www.npmjs.com/package/@aiwayds/dsh-llm-proxy)
-  [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/fan56/dsh-llm-proxy/blob/main/LICENSE)
 
   [简体中文](README.md) | [English](README.en.md)
 </div>
@@ -53,4 +52,4 @@ dsh plugin --profile <profile> add @aiwayds/dsh-llm-proxy
 
 ---
 
-*License: Apache-2.0. Author fan56.*
+本项目基于 [Apache 2.0-NC 许可证](./LICENSE) 发布（标识：LicenseRef-Apache-2.0-NC；NC 指 No Claude，不是 Non-Commercial）。该许可证为 source-available 许可，不是 OSI 认可的开源许可证。许可证文本取自 [try-works/apachenc](https://github.com/try-works/apachenc)，仅删去了其中可选的自动化代理提示段。Copyright 2026 fan56。

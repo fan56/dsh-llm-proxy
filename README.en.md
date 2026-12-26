@@ -6,7 +6,6 @@
   **Process-level LLM traffic splitting: LLM requests go through per-entry proxies from a configured list, everything else follows the system proxy (startup environment variables), and with neither configured traffic connects directly.**
 
   [![npm](https://img.shields.io/npm/v/@aiwayds/dsh-llm-proxy.svg?label=npm)](https://www.npmjs.com/package/@aiwayds/dsh-llm-proxy)
-  [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/fan56/dsh-llm-proxy/blob/main/LICENSE)
 
   [English](README.en.md) | [简体中文](README.md)
 </div>
@@ -53,4 +52,4 @@ The plugin takes effect once dsh starts — it takes over the process-global dis
 
 ---
 
-*License: Apache-2.0. Author fan56.*
+Licensed under the [Apache 2.0-NC License](./LICENSE) (identifier: LicenseRef-Apache-2.0-NC; NC = No Claude, not Non-Commercial). Source-available, not OSI-approved open source. The license text comes from [try-works/apachenc](https://github.com/try-works/apachenc) with its optional automated-agent notice removed. Copyright 2026 fan56.
