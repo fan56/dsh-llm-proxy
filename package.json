@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-llm-proxy",
-  "version": "0.10.8",
+  "version": "0.11.0",
   "description": "Route LLM traffic through per-host proxies; everything else follows the system proxy.",
   "type": "module",
   "main": "lib/index.js",
@@ -47,10 +47,10 @@
     "undici": "8.9.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/schemastery": "^3.20.0",
-    "@deepseek-ai/dsh-settings": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-skill": ">=0.3.0-rc.1 <0.4.0"
+    "@deepseek-ai/cordis": "~4.3.0",
+    "@deepseek-ai/schemastery": "^3.21.0",
+    "@deepseek-ai/dsh-settings": ">=0.4.0-rc.1 <0.5.0",
+    "@deepseek-ai/dsh-skill": ">=0.4.0-rc.1 <0.5.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -67,11 +67,11 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0",
-    "@deepseek-ai/dsh-scope": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-settings": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-skill": "0.3.0-rc.2",
-    "@deepseek-ai/schemastery": "3.20.0",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-scope": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-settings": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "3.21.0",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0",
     "@deepseek-ai/cosmokit": "1.10.0"
